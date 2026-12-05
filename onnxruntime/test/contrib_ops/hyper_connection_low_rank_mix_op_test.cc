@@ -230,6 +230,15 @@ TEST(HyperConnectionLowRankMixTest, FusedDecodeShapeRank320) {
   }
 }
 
+TEST(HyperConnectionLowRankMixTest, FusedBFloat16DecodeShapeRank256) {
+  // rows == 8 BFloat16 with (hidden, rank) = (2048, 256) selects the Tensor-Core TC8 kernels (Qwen4-35B-A3B).
+  for (bool prologue : {false, true}) {
+    for (bool request_streams_out : {true, false}) {
+      RunTest<BFloat16>(8, 4, 2048, 256, prologue, request_streams_out, kBf16Tol, prologue ? 59 : 61);
+    }
+  }
+}
+
 TEST(HyperConnectionLowRankMixTest, FusedBFloat16Hc8DecodeRank320) {
   if (!HasCudaEnvironment(900)) {
     GTEST_SKIP() << "HcUpPreHc8Tc8Kernel requires CUDA SM90+";
