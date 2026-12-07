@@ -10,9 +10,20 @@
 #include <cstdlib>
 #include <exception>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
 #include "onnxruntime_cxx_api.h"
 
 #include "cuda_ep_factory.h"
+#include "core/providers/cuda/cuda_moe_elastic_api.h"
+#include "core/providers/cuda/qmoe_session_controller.h"
 #include "ep/api.h"  // onnxruntime::ep::ApiInit(), onnxruntime::ep::Api()
 
 #ifndef _WIN32
@@ -20,6 +31,10 @@
 #else
 #define EXPORT_SYMBOL
 #endif
+
+namespace {
+std::atomic<const OrtApi*> g_plugin_ort_api{nullptr};
+}  // namespace
 
 extern "C" {
 
@@ -72,6 +87,7 @@ EXPORT_SYMBOL OrtStatus* CreateEpFactories(
   }
 
   const OrtApi* ort_api = &onnxruntime::ep::Api().ort;
+  g_plugin_ort_api.store(ort_api, std::memory_order_release);
   const OrtEpApi* ep_api = &onnxruntime::ep::Api().ep;
 
   if (default_logger == nullptr) {
@@ -135,6 +151,57 @@ EXPORT_SYMBOL OrtStatus* CreateEpFactories(
 EXPORT_SYMBOL OrtStatus* ReleaseEpFactory(OrtEpFactory* factory) {
   delete static_cast<onnxruntime::cuda_plugin::CudaEpFactory*>(factory);
   return nullptr;
+}
+
+EXPORT_SYMBOL OrtStatus* OrtCudaMoeTrySetDeviceElasticReclaimBytes(int device_id,
+                                                                   uint64_t reclaim_bytes,
+                                                                   uint64_t* out_evicted_bytes) noexcept {
+  const OrtApi* ort_api = g_plugin_ort_api.load(std::memory_order_acquire);
+  auto make_status = [ort_api](OrtErrorCode code, const char* msg) noexcept -> OrtStatus* {
+    if (ort_api != nullptr) {
+      return ort_api->CreateStatus(code, msg);
+    }
+    // Fallback before CreateEpFactories: resolve OrtGetApiBase from the host process and use v1 CreateStatus.
+    using FnGetApiBase = const OrtApiBase*(ORT_API_CALL*)();
+    FnGetApiBase get_api_base = nullptr;
+#if defined(_WIN32)
+    if (HMODULE mod = GetModuleHandleA("onnxruntime.dll")) {
+      get_api_base = reinterpret_cast<FnGetApiBase>(GetProcAddress(mod, "OrtGetApiBase"));
+    }
+    if (get_api_base == nullptr) {
+      get_api_base = reinterpret_cast<FnGetApiBase>(GetProcAddress(GetModuleHandleA(nullptr), "OrtGetApiBase"));
+    }
+#else
+    get_api_base = reinterpret_cast<FnGetApiBase>(dlsym(RTLD_DEFAULT, "OrtGetApiBase"));
+#endif
+    if (get_api_base != nullptr) {
+      if (const OrtApiBase* api_base = get_api_base()) {
+        if (const OrtApi* api_v1 = api_base->GetApi(1)) {
+          return api_v1->CreateStatus(code, msg);
+        }
+      }
+    }
+    std::fprintf(stderr,
+                 "CUDA Plugin EP error: %s\nUnable to resolve OrtApi::CreateStatus() to create an OrtStatus. Aborting.\n",
+                 msg);
+    std::abort();
+  };
+  if (out_evicted_bytes == nullptr) {
+    return make_status(ORT_INVALID_ARGUMENT, "OrtCudaMoeTrySetDeviceElasticReclaimBytes: out_evicted_bytes is null.");
+  }
+  uint64_t evicted = 0;
+  onnxruntime::common::Status st =
+      onnxruntime::cuda::QMoESessionController::TrySetDeviceElasticReclaimBytes(device_id, reclaim_bytes, evicted);
+  if (!st.IsOK()) {
+    const OrtErrorCode code = (st.Code() == onnxruntime::common::INVALID_ARGUMENT) ? ORT_INVALID_ARGUMENT : ORT_FAIL;
+    return make_status(code, st.ErrorMessage().c_str());
+  }
+  *out_evicted_bytes = evicted;
+  return nullptr;
+}
+
+EXPORT_SYMBOL uint64_t OrtCudaMoeSetDeviceElasticReclaimBytes(int device_id, uint64_t reclaim_bytes) noexcept {
+  return onnxruntime::cuda::QMoESessionController::SetDeviceElasticReclaimBytes(device_id, reclaim_bytes);
 }
 
 }  // extern "C"
